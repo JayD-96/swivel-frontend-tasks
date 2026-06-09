@@ -2,14 +2,16 @@
   "name": "swivel-gaming-acceptance-criteria",
   "private": true,
   "type": "module",
-  "packageManager": "yarn@4.6.0",
+  "engines": {
+    "node": "24.x"
+  },
   "scripts": {
     "dev:client": "vite --host 127.0.0.1 --port 4173",
     "dev:server": "tsx watch server/index.ts",
     "build:client": "vite build",
     "build:server": "tsc -p tsconfig.server.json",
-    "build": "yarn build:client && yarn build:server",
-    "start": "NODE_ENV=production node dist/server/index.js",
+    "build": "npm run build:client && npm run build:server",
+    "start": "NODE_ENV=production node dist/server/server/index.js",
     "lint": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.server.json --noEmit"
   },
   "dependencies": {

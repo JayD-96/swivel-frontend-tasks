@@ -16,12 +16,12 @@ Full-stack TypeScript app for storing frontend acceptance criteria by `Epic -> L
 Use two terminals:
 
 ```bash
-yarn install
-yarn dev:server
+npm install
+npm run dev:server
 ```
 
 ```bash
-yarn dev:client
+npm run dev:client
 ```
 
 Frontend runs on `http://127.0.0.1:4173`.
@@ -30,17 +30,17 @@ Backend runs on `http://127.0.0.1:4000`.
 ## Production build
 
 ```bash
-yarn install
-yarn build
-yarn start
+npm install
+npm run build
+npm start
 ```
 
-`yarn start` serves both the API and the built frontend from the Express server.
+`npm start` serves both the API and the built frontend from the Express server.
 
 If you want to force a specific bind address locally, use:
 
 ```bash
-LISTEN_HOST=127.0.0.1 yarn start
+LISTEN_HOST=127.0.0.1 npm start
 ```
 
 ## Data
@@ -62,4 +62,4 @@ Requirements:
 - Node 24+
 - persistent disk for the SQLite file
 - optional `LISTEN_HOST` override when the platform expects a custom bind address
-- command: `yarn build && yarn start`
+- command: `npm run build && npm start`
