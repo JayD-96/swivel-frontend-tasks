@@ -47,6 +47,7 @@ type TaskRow = {
 };
 
 let database: DatabaseSync | null = null;
+const shouldSeedSampleData = process.env.ENABLE_SAMPLE_DATA === "true";
 
 function slugify(value: string) {
   return value
@@ -108,7 +109,9 @@ function ensureDatabase() {
     CREATE INDEX IF NOT EXISTS idx_tasks_level_id ON tasks(level_id);
   `);
 
-  seedDatabase(database);
+  if (shouldSeedSampleData) {
+    seedDatabase(database);
+  }
 
   return database;
 }
