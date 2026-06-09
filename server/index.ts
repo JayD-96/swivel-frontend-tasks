@@ -55,6 +55,7 @@ app.post("/api/tasks", (request, response) => {
     levelId: Number(body.levelId),
     title: body.title ?? "",
     summary: body.summary ?? "",
+    acceptanceCriteria: body.acceptanceCriteria ?? "",
     frontendVerified: Boolean(body.frontendVerified),
     mergedToDevelop: Boolean(body.mergedToDevelop),
   });

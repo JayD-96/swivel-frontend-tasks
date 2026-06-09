@@ -1,4 +1,11 @@
-import { useEffect, useState, type FormEvent } from "react";
+import {
+  Children,
+  isValidElement,
+  useEffect,
+  useState,
+  type ComponentPropsWithoutRef,
+  type FormEvent,
+} from "react";
 import ReactMarkdown from "react-markdown";
 import rehypeSanitize from "rehype-sanitize";
 import remarkGfm from "remark-gfm";
@@ -8,7 +15,6 @@ import type {
   CreateTaskInput,
   EpicBadge,
   EpicRecord,
-  LevelRecord,
   TaskRecord,
   UpdateTaskCriteriaInput,
   UpdateTaskStatusInput,
@@ -16,14 +22,22 @@ import type {
 import { epicBadgeOptions } from "../shared/types";
 
 type EpicFormState = CreateEpicInput;
+type TaskFilter = "all" | "needs-verification" | "not-merged" | "ready";
 
 type TaskFormState = {
   epicId: number | null;
-  levelId: number | null;
   title: string;
   summary: string;
+  acceptanceCriteria: string;
   frontendVerified: boolean;
   mergedToDevelop: boolean;
+};
+
+type TaskDirectoryEntry = TaskRecord & {
+  epicId: number;
+  epicName: string;
+  epicBadge: EpicBadge;
+  levelId: number;
 };
 
 const emptyEpicForm: EpicFormState = {
@@ -33,14 +47,26 @@ const emptyEpicForm: EpicFormState = {
   summary: "",
 };
 
+const emptyCriteriaDraft = "# Acceptance criteria\n\n## Required\n- [ ] Add acceptance criteria here.";
+
 const emptyTaskForm: TaskFormState = {
   epicId: null,
-  levelId: null,
   title: "",
   summary: "",
+  acceptanceCriteria: emptyCriteriaDraft,
   frontendVerified: false,
   mergedToDevelop: false,
 };
+
+const taskFilterOptions: Array<{
+  value: TaskFilter;
+  label: string;
+}> = [
+  { value: "all", label: "All tasks" },
+  { value: "needs-verification", label: "Needs FE verification" },
+  { value: "not-merged", label: "Not on develop" },
+  { value: "ready", label: "Ready on develop" },
+];
 
 async function request<T>(input: RequestInfo, init?: RequestInit) {
   const response = await fetch(input, {
@@ -74,6 +100,62 @@ function formatStateLabel(value: boolean, positive: string, negative: string) {
   return value ? positive : negative;
 }
 
+function formatDateLabel(value: string) {
+  return new Intl.DateTimeFormat("en-GB", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+  }).format(new Date(value));
+}
+
+function normalizeForSearch(value: string) {
+  return value.trim().toLowerCase();
+}
+
+function flattenEpicTasks(epic: EpicRecord): TaskDirectoryEntry[] {
+  return epic.levels
+    .flatMap((level) =>
+      level.tasks.map((task) => ({
+        ...task,
+        epicId: epic.id,
+        epicName: epic.name,
+        epicBadge: epic.badge,
+        levelId: level.id,
+      }))
+    )
+    .sort((left, right) => {
+      if (left.mergedToDevelop !== right.mergedToDevelop) {
+        return Number(left.mergedToDevelop) - Number(right.mergedToDevelop);
+      }
+
+      if (left.frontendVerified !== right.frontendVerified) {
+        return Number(left.frontendVerified) - Number(right.frontendVerified);
+      }
+
+      return left.title.localeCompare(right.title);
+    });
+}
+
+function flattenAllTasks(epics: EpicRecord[]) {
+  return epics.flatMap((epic) => flattenEpicTasks(epic));
+}
+
+function matchesTaskFilter(task: TaskDirectoryEntry, filter: TaskFilter) {
+  if (filter === "needs-verification") {
+    return !task.frontendVerified;
+  }
+
+  if (filter === "not-merged") {
+    return !task.mergedToDevelop;
+  }
+
+  if (filter === "ready") {
+    return task.frontendVerified && task.mergedToDevelop;
+  }
+
+  return true;
+}
+
 function StateChip({
   label,
   complete,
@@ -88,23 +170,50 @@ function StateChip({
   );
 }
 
+function MarkdownListItem({
+  className,
+  children,
+  ...props
+}: ComponentPropsWithoutRef<"li">) {
+  if (!className?.includes("task-list-item")) {
+    return (
+      <li className={className} {...props}>
+        {children}
+      </li>
+    );
+  }
+
+  const nodes = Children.toArray(children).filter(
+    (child) => !(typeof child === "string" && child.trim().length === 0)
+  );
+  const checkbox =
+    nodes.find((child) => isValidElement(child) && child.type === "input") ?? null;
+  const content = nodes.filter((child) => !(isValidElement(child) && child.type === "input"));
+
+  return (
+    <li className="criteria-task-item" {...props}>
+      <span className="criteria-task-checkbox">{checkbox}</span>
+      <div className="criteria-task-body">{content}</div>
+    </li>
+  );
+}
+
 export default function App() {
   const [epics, setEpics] = useState<EpicRecord[]>([]);
   const [selectedEpicId, setSelectedEpicId] = useState<number | null>(null);
-  const [selectedLevelId, setSelectedLevelId] = useState<number | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<number | null>(null);
   const [initialLoading, setInitialLoading] = useState(true);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [busyLabel, setBusyLabel] = useState<string | null>(null);
+  const [epicQuery, setEpicQuery] = useState("");
+  const [taskQuery, setTaskQuery] = useState("");
+  const [taskFilter, setTaskFilter] = useState<TaskFilter>("all");
   const [epicForm, setEpicForm] = useState<EpicFormState>(emptyEpicForm);
   const [taskForm, setTaskForm] = useState<TaskFormState>(emptyTaskForm);
-  const [criteriaDraft, setCriteriaDraft] = useState(
-    "# Acceptance criteria\n\n## Required\n- [ ] Add acceptance criteria here."
-  );
+  const [criteriaDraft, setCriteriaDraft] = useState(emptyCriteriaDraft);
 
   async function fetchBootstrap(preferred?: {
     epicId?: number | null;
-    levelId?: number | null;
     taskId?: number | null;
   }) {
     const bootstrap = await request<BootstrapResponse>("/api/bootstrap");
@@ -115,19 +224,14 @@ export default function App() {
       bootstrap.epics.find((epic) => epic.id === selectedEpicId) ??
       bootstrap.epics[0] ??
       null;
-    const nextLevel =
-      nextEpic?.levels.find((level) => level.id === preferred?.levelId) ??
-      nextEpic?.levels.find((level) => level.id === selectedLevelId) ??
-      nextEpic?.levels[0] ??
-      null;
+    const nextTasks = nextEpic ? flattenEpicTasks(nextEpic) : [];
     const nextTask =
-      nextLevel?.tasks.find((task) => task.id === preferred?.taskId) ??
-      nextLevel?.tasks.find((task) => task.id === selectedTaskId) ??
-      nextLevel?.tasks[0] ??
+      nextTasks.find((task) => task.id === preferred?.taskId) ??
+      nextTasks.find((task) => task.id === selectedTaskId) ??
+      nextTasks[0] ??
       null;
 
     setSelectedEpicId(nextEpic?.id ?? null);
-    setSelectedLevelId(nextLevel?.id ?? null);
     setSelectedTaskId(nextTask?.id ?? null);
   }
 
@@ -166,9 +270,48 @@ export default function App() {
     };
   }, []);
 
-  const selectedEpic = epics.find((epic) => epic.id === selectedEpicId) ?? null;
-  const selectedLevel = selectedEpic?.levels.find((level) => level.id === selectedLevelId) ?? null;
-  const selectedTask = selectedLevel?.tasks.find((task) => task.id === selectedTaskId) ?? null;
+  const allTasks = flattenAllTasks(epics);
+  const totalTasks = allTasks.length;
+  const mergedTasks = allTasks.filter((task) => task.mergedToDevelop).length;
+  const verifiedTasks = allTasks.filter((task) => task.frontendVerified).length;
+
+  const visibleEpics = epics.filter((epic) => {
+    const query = normalizeForSearch(epicQuery);
+    if (!query) {
+      return true;
+    }
+
+    return normalizeForSearch([epic.name, epic.owner, epic.summary].join(" ")).includes(query);
+  });
+
+  const selectedEpic =
+    visibleEpics.find((epic) => epic.id === selectedEpicId) ??
+    epics.find((epic) => epic.id === selectedEpicId) ??
+    visibleEpics[0] ??
+    epics[0] ??
+    null;
+  const selectedEpicTasks = selectedEpic ? flattenEpicTasks(selectedEpic) : [];
+  const selectedTask =
+    selectedEpicTasks.find((task) => task.id === selectedTaskId) ??
+    selectedEpicTasks[0] ??
+    null;
+
+  const visibleTasks = selectedEpicTasks.filter((task) => {
+    const query = normalizeForSearch(taskQuery);
+    const inFilter = matchesTaskFilter(task, taskFilter);
+
+    if (!inFilter) {
+      return false;
+    }
+
+    if (!query) {
+      return true;
+    }
+
+    return normalizeForSearch([task.title, task.summary, task.acceptanceCriteria].join(" ")).includes(
+      query
+    );
+  });
 
   useEffect(() => {
     if (selectedTask) {
@@ -176,43 +319,42 @@ export default function App() {
       return;
     }
 
-    setCriteriaDraft("# Acceptance criteria\n\n## Required\n- [ ] Add acceptance criteria here.");
-  }, [selectedTask]);
+    setCriteriaDraft(emptyCriteriaDraft);
+  }, [selectedTask?.id, selectedTask?.acceptanceCriteria]);
+
+  useEffect(() => {
+    if (!selectedEpic) {
+      setSelectedEpicId(null);
+      setSelectedTaskId(null);
+      return;
+    }
+
+    if (selectedEpic.id !== selectedEpicId) {
+      setSelectedEpicId(selectedEpic.id);
+      return;
+    }
+
+    if (selectedTaskId && selectedEpicTasks.some((task) => task.id === selectedTaskId)) {
+      return;
+    }
+
+    setSelectedTaskId(selectedEpicTasks[0]?.id ?? null);
+  }, [selectedEpic, selectedEpicId, selectedEpicTasks, selectedTaskId]);
 
   useEffect(() => {
     setTaskForm((current) => ({
       ...current,
       epicId: selectedEpic?.id ?? current.epicId,
-      levelId: selectedLevel?.id ?? current.levelId,
     }));
-  }, [selectedEpic, selectedLevel]);
-
-  const totalTasks = epics.reduce(
-    (sum, epic) => sum + epic.levels.reduce((levelSum, level) => levelSum + level.tasks.length, 0),
-    0
-  );
-  const mergedTasks = epics.reduce(
-    (sum, epic) =>
-      sum +
-      epic.levels.reduce(
-        (levelSum, level) => levelSum + level.tasks.filter((task) => task.mergedToDevelop).length,
-        0
-      ),
-    0
-  );
+  }, [selectedEpic]);
 
   function selectEpic(epic: EpicRecord) {
     setSelectedEpicId(epic.id);
-    setSelectedLevelId(epic.levels[0]?.id ?? null);
-    setSelectedTaskId(epic.levels[0]?.tasks[0]?.id ?? null);
+    setSelectedTaskId(flattenEpicTasks(epic)[0]?.id ?? null);
   }
 
-  function selectLevel(level: LevelRecord) {
-    setSelectedLevelId(level.id);
-    setSelectedTaskId(level.tasks[0]?.id ?? null);
-  }
-
-  function selectTask(task: TaskRecord) {
+  function selectTask(task: TaskDirectoryEntry) {
+    setSelectedEpicId(task.epicId);
     setSelectedTaskId(task.id);
   }
 
@@ -226,24 +368,33 @@ export default function App() {
       });
 
       setEpicForm(emptyEpicForm);
-      await fetchBootstrap({ epicId: createdEpic.id, levelId: createdEpic.levels[0]?.id ?? null });
+      await fetchBootstrap({ epicId: createdEpic.id });
     });
   }
 
   async function handleCreateTask(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
 
-    if (!taskForm.epicId || !taskForm.levelId) {
-      setErrorMessage("Choose an epic and level before creating a task.");
+    if (!taskForm.epicId) {
+      setErrorMessage("Choose an epic before creating a task.");
+      return;
+    }
+
+    const targetEpic = epics.find((epic) => epic.id === taskForm.epicId) ?? null;
+    const defaultLevelId = targetEpic?.levels[0]?.id ?? null;
+
+    if (!defaultLevelId) {
+      setErrorMessage("This epic is missing its internal task bucket. Recreate the epic or add levels in the database.");
       return;
     }
 
     await runMutation("Creating task", async () => {
       const payload: CreateTaskInput = {
-        epicId: taskForm.epicId!,
-        levelId: taskForm.levelId!,
+        epicId: taskForm.epicId,
+        levelId: defaultLevelId,
         title: taskForm.title,
         summary: taskForm.summary,
+        acceptanceCriteria: taskForm.acceptanceCriteria,
         frontendVerified: taskForm.frontendVerified,
         mergedToDevelop: taskForm.mergedToDevelop,
       };
@@ -255,16 +406,15 @@ export default function App() {
 
       setTaskForm({
         epicId: taskForm.epicId,
-        levelId: taskForm.levelId,
         title: "",
         summary: "",
+        acceptanceCriteria: emptyCriteriaDraft,
         frontendVerified: false,
         mergedToDevelop: false,
       });
 
       await fetchBootstrap({
         epicId: taskForm.epicId,
-        levelId: taskForm.levelId,
         taskId: createdTask.id,
       });
     });
@@ -288,7 +438,6 @@ export default function App() {
 
       await fetchBootstrap({
         epicId: selectedEpicId,
-        levelId: selectedLevelId,
         taskId: selectedTask.id,
       });
     });
@@ -308,14 +457,10 @@ export default function App() {
 
       await fetchBootstrap({
         epicId: selectedEpicId,
-        levelId: selectedLevelId,
         taskId: selectedTask.id,
       });
     });
   }
-
-  const taskFormEpic =
-    epics.find((epic) => epic.id === taskForm.epicId) ?? selectedEpic ?? epics[0] ?? null;
 
   if (initialLoading) {
     return (
@@ -323,7 +468,7 @@ export default function App() {
         <div className="loading-card">
           <span className="eyebrow">Swivel Gaming</span>
           <h1>Loading acceptance criteria</h1>
-          <p>Preparing epics, levels, tasks, and verification states.</p>
+          <p>Preparing epics, tasks, and verification states.</p>
         </div>
       </main>
     );
@@ -336,8 +481,8 @@ export default function App() {
           <span className="eyebrow">Swivel Gaming</span>
           <h1>Acceptance criteria</h1>
           <p>
-            One place for frontend to track epic acceptance criteria, manual FE verification, and
-            whether work is already on develop.
+            A task directory for frontend acceptance criteria, manual FE verification, and develop
+            merge status.
           </p>
         </div>
 
@@ -351,12 +496,12 @@ export default function App() {
             <span>Tasks</span>
           </div>
           <div className="stat-card">
-            <strong>{mergedTasks}</strong>
-            <span>Merged</span>
+            <strong>{verifiedTasks}</strong>
+            <span>FE verified</span>
           </div>
           <div className="stat-card">
-            <strong>{totalTasks - mergedTasks}</strong>
-            <span>Pending merge</span>
+            <strong>{mergedTasks}</strong>
+            <span>On develop</span>
           </div>
         </div>
 
@@ -364,28 +509,51 @@ export default function App() {
           <div className="panel-header">
             <div>
               <p className="panel-kicker">Browse</p>
-              <h2>Epics</h2>
+              <h2>Epic directory</h2>
             </div>
+            <span className="panel-meta">{visibleEpics.length} visible</span>
           </div>
+
+          <label className="search-field">
+            <span>Search epics</span>
+            <input
+              value={epicQuery}
+              onChange={(event) => setEpicQuery(event.target.value)}
+              placeholder="Search by epic, owner, or summary"
+            />
+          </label>
+
           <div className="epic-list">
-            {epics.map((epic) => (
-              <button
-                key={epic.id}
-                type="button"
-                className={`list-card ${selectedEpic?.id === epic.id ? "active" : ""}`}
-                onClick={() => selectEpic(epic)}
-              >
-                <div className="row-between">
-                  <h3>{epic.name}</h3>
-                  <span className={`badge ${epic.badge}`}>{getBadgeLabel(epic.badge)}</span>
-                </div>
-                <p>{epic.owner}</p>
-                <div className="meta-row">
-                  <span>{epic.levels.length} levels</span>
-                  <span>{epic.levels.reduce((sum, level) => sum + level.tasks.length, 0)} tasks</span>
-                </div>
-              </button>
-            ))}
+            {visibleEpics.length ? (
+              visibleEpics.map((epic) => {
+                const epicTasks = flattenEpicTasks(epic);
+                return (
+                  <button
+                    key={epic.id}
+                    type="button"
+                    className={`list-card ${selectedEpic?.id === epic.id ? "active" : ""}`}
+                    onClick={() => selectEpic(epic)}
+                  >
+                    <div className="row-between">
+                      <h3>{epic.name}</h3>
+                      <span className={`badge ${epic.badge}`}>{getBadgeLabel(epic.badge)}</span>
+                    </div>
+                    <p>{epic.summary}</p>
+                    <div className="meta-row">
+                      <span>{epic.owner}</span>
+                      <span>{epicTasks.length} tasks</span>
+                      <span>{epicTasks.filter((task) => !task.mergedToDevelop).length} pending</span>
+                    </div>
+                  </button>
+                );
+              })
+            ) : (
+              <div className="empty-state">
+                {epics.length
+                  ? "No epics match the current search."
+                  : "No epics yet. Create one to start organizing tasks."}
+              </div>
+            )}
           </div>
         </section>
 
@@ -396,6 +564,7 @@ export default function App() {
               <h2>New epic</h2>
             </div>
           </div>
+
           <form className="form-stack" onSubmit={handleCreateEpic}>
             <label className="field">
               <span>Epic name</span>
@@ -404,7 +573,7 @@ export default function App() {
                 onChange={(event) =>
                   setEpicForm((current) => ({ ...current, name: event.target.value }))
                 }
-                placeholder="Swivel Gaming VIP hub"
+                placeholder="Swivel Gaming wallet prompts"
               />
             </label>
 
@@ -445,7 +614,7 @@ export default function App() {
                 onChange={(event) =>
                   setEpicForm((current) => ({ ...current, summary: event.target.value }))
                 }
-                placeholder="Explain what this epic changes and why the acceptance criteria should live here."
+                placeholder="What this epic changes and why the frontend team should keep its acceptance criteria here."
               />
             </label>
 
@@ -457,73 +626,83 @@ export default function App() {
       </aside>
 
       <main className="main">
-        <section className="hero-grid">
-          <article className="hero-card hero-primary">
+        <section className="overview-card">
+          <div className="overview-copy">
             <span className={`badge ${selectedEpic?.badge ?? "product"}`}>
               {selectedEpic ? getBadgeLabel(selectedEpic.badge) : "Product"}
             </span>
             <h2>{selectedEpic?.name ?? "No epic selected"}</h2>
             <p>
               {selectedEpic?.summary ??
-                "Create an epic to start organizing Swivel Gaming frontend acceptance criteria."}
+                "Create an epic to start documenting Swivel Gaming frontend acceptance criteria."}
             </p>
-            <div className="hero-meta">
-              <span>{selectedEpic?.owner ?? "Frontend"}</span>
-              <span>{selectedEpic?.levels.length ?? 0} levels</span>
-            </div>
-          </article>
+          </div>
 
-          <article className="hero-card hero-secondary">
-            <span className="eyebrow">Workflow</span>
-            <h3>Epic → Level → Task → Acceptance criteria</h3>
-            <p>
-              Each task also carries two release states: manual frontend verification and develop
-              merge status, so your team can tell what is documented versus what is already shipped
-              into the shared branch.
-            </p>
+          <div className="overview-meta">
+            <div className="overview-stat">
+              <span>Owner</span>
+              <strong>{selectedEpic?.owner ?? "Frontend"}</strong>
+            </div>
+            <div className="overview-stat">
+              <span>Tasks</span>
+              <strong>{selectedEpicTasks.length}</strong>
+            </div>
+            <div className="overview-stat">
+              <span>Need merge</span>
+              <strong>{selectedEpicTasks.filter((task) => !task.mergedToDevelop).length}</strong>
+            </div>
+            <div className="overview-stat">
+              <span>Need FE check</span>
+              <strong>{selectedEpicTasks.filter((task) => !task.frontendVerified).length}</strong>
+            </div>
+          </div>
+        </section>
+
+        {(busyLabel || errorMessage) && (
+          <section className="feedback-row">
             {busyLabel ? <p className="status-banner">{busyLabel}…</p> : null}
             {errorMessage ? <p className="error-banner">{errorMessage}</p> : null}
-          </article>
-        </section>
+          </section>
+        )}
 
-        <section className="panel">
-          <div className="panel-header">
-            <div>
-              <p className="panel-kicker">Levels</p>
-              <h2>{selectedEpic ? `${selectedEpic.name} levels` : "Levels"}</h2>
-            </div>
-          </div>
-          <div className="level-grid">
-            {selectedEpic?.levels.map((level) => (
-              <button
-                key={level.id}
-                type="button"
-                className={`level-card ${selectedLevel?.id === level.id ? "active" : ""}`}
-                onClick={() => selectLevel(level)}
-              >
-                <h3>{level.name}</h3>
-                <p>{level.description}</p>
-                <div className="meta-row">
-                  <span>{level.tasks.length} tasks</span>
-                  <span>Open level</span>
-                </div>
-              </button>
-            )) ?? <div className="empty-state">Create an epic to generate its default levels.</div>}
-          </div>
-        </section>
-
-        <section className="content-grid">
+        <section className="workspace-grid">
           <div className="content-column">
             <section className="panel">
               <div className="panel-header">
                 <div>
                   <p className="panel-kicker">Tasks</p>
-                  <h2>{selectedLevel ? `${selectedLevel.name} tasks` : "Tasks"}</h2>
+                  <h2>{selectedEpic ? `${selectedEpic.name} tasks` : "Task directory"}</h2>
+                </div>
+                <span className="panel-meta">{visibleTasks.length} shown</span>
+              </div>
+
+              <div className="task-toolbar">
+                <label className="search-field">
+                  <span>Find a task</span>
+                  <input
+                    value={taskQuery}
+                    onChange={(event) => setTaskQuery(event.target.value)}
+                    placeholder="Search title, summary, or criteria"
+                  />
+                </label>
+
+                <div className="filter-row" role="tablist" aria-label="Task filters">
+                  {taskFilterOptions.map((filterOption) => (
+                    <button
+                      key={filterOption.value}
+                      type="button"
+                      className={`filter-pill ${taskFilter === filterOption.value ? "active" : ""}`}
+                      onClick={() => setTaskFilter(filterOption.value)}
+                    >
+                      {filterOption.label}
+                    </button>
+                  ))}
                 </div>
               </div>
+
               <div className="task-list">
-                {selectedLevel?.tasks.length ? (
-                  selectedLevel.tasks.map((task) => (
+                {visibleTasks.length ? (
+                  visibleTasks.map((task) => (
                     <button
                       key={task.id}
                       type="button"
@@ -532,7 +711,7 @@ export default function App() {
                     >
                       <div className="row-between">
                         <h3>{task.title}</h3>
-                        <span className="mini-pill">Criteria</span>
+                        <span className="task-date">{formatDateLabel(task.updatedAt)}</span>
                       </div>
                       <p>{task.summary}</p>
                       <div className="chip-row">
@@ -541,8 +720,12 @@ export default function App() {
                       </div>
                     </button>
                   ))
+                ) : selectedEpic ? (
+                  <div className="empty-state">
+                    No tasks match this search or filter. Clear the filters or create a new task.
+                  </div>
                 ) : (
-                  <div className="empty-state">No tasks yet for this level.</div>
+                  <div className="empty-state">Create an epic to start adding tasks.</div>
                 )}
               </div>
             </section>
@@ -554,6 +737,7 @@ export default function App() {
                   <h2>New task</h2>
                 </div>
               </div>
+
               <form className="form-stack" onSubmit={handleCreateTask}>
                 <label className="field">
                   <span>Task title</span>
@@ -562,52 +746,32 @@ export default function App() {
                     onChange={(event) =>
                       setTaskForm((current) => ({ ...current, title: event.target.value }))
                     }
-                    placeholder="Gameplay CTA audit"
+                    placeholder="System notifications content rules"
                   />
                 </label>
 
-                <div className="field-row">
-                  <label className="field">
-                    <span>Epic</span>
-                    <select
-                      value={taskForm.epicId ?? ""}
-                      onChange={(event) => {
-                        const nextEpicId = Number(event.target.value);
-                        const nextEpic = epics.find((epic) => epic.id === nextEpicId) ?? null;
-                        setTaskForm((current) => ({
-                          ...current,
-                          epicId: nextEpicId,
-                          levelId: nextEpic?.levels[0]?.id ?? null,
-                        }));
-                      }}
-                    >
-                      {epics.map((epic) => (
+                <label className="field">
+                  <span>Epic</span>
+                  <select
+                    value={taskForm.epicId ?? ""}
+                    onChange={(event) =>
+                      setTaskForm((current) => ({
+                        ...current,
+                        epicId: Number(event.target.value),
+                      }))
+                    }
+                  >
+                    {epics.length ? (
+                      epics.map((epic) => (
                         <option key={epic.id} value={epic.id}>
                           {epic.name}
                         </option>
-                      ))}
-                    </select>
-                  </label>
-
-                  <label className="field">
-                    <span>Level</span>
-                    <select
-                      value={taskForm.levelId ?? ""}
-                      onChange={(event) =>
-                        setTaskForm((current) => ({
-                          ...current,
-                          levelId: Number(event.target.value),
-                        }))
-                      }
-                    >
-                      {taskFormEpic?.levels.map((level) => (
-                        <option key={level.id} value={level.id}>
-                          {level.name}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
-                </div>
+                      ))
+                    ) : (
+                      <option value="">Create an epic first</option>
+                    )}
+                  </select>
+                </label>
 
                 <label className="field">
                   <span>Summary</span>
@@ -617,6 +781,21 @@ export default function App() {
                       setTaskForm((current) => ({ ...current, summary: event.target.value }))
                     }
                     placeholder="Short note about what this task changes in the Swivel Gaming frontend."
+                  />
+                </label>
+
+                <label className="field">
+                  <span>Initial acceptance criteria</span>
+                  <textarea
+                    className="markdown-editor compact-editor"
+                    value={taskForm.acceptanceCriteria}
+                    onChange={(event) =>
+                      setTaskForm((current) => ({
+                        ...current,
+                        acceptanceCriteria: event.target.value,
+                      }))
+                    }
+                    placeholder="# Acceptance criteria"
                   />
                 </label>
 
@@ -649,7 +828,11 @@ export default function App() {
                   </label>
                 </div>
 
-                <button className="primary-button" type="submit" disabled={Boolean(busyLabel)}>
+                <button
+                  className="primary-button"
+                  type="submit"
+                  disabled={!epics.length || Boolean(busyLabel)}
+                >
                   Create task
                 </button>
               </form>
@@ -660,19 +843,20 @@ export default function App() {
             <section className="panel">
               <div className="panel-header">
                 <div>
-                  <p className="panel-kicker">Detail</p>
-                  <h2>{selectedTask?.title ?? "Acceptance criteria"}</h2>
+                  <p className="panel-kicker">Acceptance criteria</p>
+                  <h2>{selectedTask?.title ?? "Select a task"}</h2>
                 </div>
               </div>
 
               {selectedTask ? (
                 <div className="detail-stack">
-                  <div className="chip-row">
-                    <span className={`badge ${selectedEpic?.badge ?? "product"}`}>
-                      {selectedEpic?.name}
-                    </span>
-                    <span className="mini-pill">{selectedLevel?.name}</span>
-                    <span className="mini-pill">{selectedTask.title}</span>
+                  <div className="detail-header">
+                    <div className="chip-row">
+                      <span className={`badge ${selectedTask.epicBadge}`}>{selectedTask.epicName}</span>
+                    </div>
+                    <p className="helper-text">
+                      Last updated {formatDateLabel(selectedTask.updatedAt)}.
+                    </p>
                   </div>
 
                   <div className="status-panel">
@@ -713,13 +897,19 @@ export default function App() {
                       </button>
                     </div>
                     <p className="helper-text">
-                      Use these states to track whether frontend manually verified the acceptance
-                      criteria and whether the task is already on develop.
+                      Keep these flags updated so the team can see whether frontend verified the
+                      task manually and whether the work already landed on develop.
                     </p>
                   </div>
 
                   <div className="markdown-shell">
-                    <ReactMarkdown rehypePlugins={[rehypeSanitize]} remarkPlugins={[remarkGfm]}>
+                    <ReactMarkdown
+                      rehypePlugins={[rehypeSanitize]}
+                      remarkPlugins={[remarkGfm]}
+                      components={{
+                        li: MarkdownListItem,
+                      }}
+                    >
                       {selectedTask.acceptanceCriteria}
                     </ReactMarkdown>
                   </div>
@@ -733,7 +923,7 @@ export default function App() {
               <div className="panel-header">
                 <div>
                   <p className="panel-kicker">Edit</p>
-                  <h2>Acceptance criteria</h2>
+                  <h2>Criteria markdown</h2>
                 </div>
               </div>
 
@@ -741,14 +931,17 @@ export default function App() {
                 <label className="field">
                   <span>Markdown</span>
                   <textarea
+                    className="markdown-editor"
                     value={criteriaDraft}
                     onChange={(event) => setCriteriaDraft(event.target.value)}
                     placeholder="# Acceptance criteria"
+                    disabled={!selectedTask}
                   />
                 </label>
                 <p className="helper-text">
-                  Supports headings, bullets, and markdown checklists for Swivel Gaming frontend
-                  acceptance criteria.
+                  {selectedTask
+                    ? "Supports headings, lists, checklists, and inline code. Search uses the saved markdown too, so tasks stay easy to find later."
+                    : "Create or select a task first. You can write the first acceptance criteria directly in the New task form."}
                 </p>
                 <button
                   className="primary-button"

@@ -443,7 +443,9 @@ export function createTask(input: CreateTaskInput) {
     levelId: input.levelId,
     title: input.title.trim(),
     summary: input.summary.trim(),
-    acceptanceCriteria: `# ${input.title.trim()}\n\n## Required\n- [ ] Add acceptance criteria here.`,
+    acceptanceCriteria:
+      input.acceptanceCriteria.trim() ||
+      `# ${input.title.trim()}\n\n## Required\n- [ ] Add acceptance criteria here.`,
     frontendVerified: input.frontendVerified,
     mergedToDevelop: input.mergedToDevelop,
   });

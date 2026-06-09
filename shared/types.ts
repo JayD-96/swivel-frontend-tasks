@@ -49,6 +49,7 @@ export interface CreateTaskInput {
   levelId: number;
   title: string;
   summary: string;
+  acceptanceCriteria: string;
   frontendVerified: boolean;
   mergedToDevelop: boolean;
 }
